@@ -2544,7 +2544,9 @@ private EditText newmsg;
                     if (sounds.get(SOUND_TYPING) != 0)
                         audioIcons.play(sounds.get(SOUND_TYPING), 1.0f, 1.0f, 0, 0, 1.0f);
 
-                    if (ttsWrapper != null && prefs.get("typing_checkbox", false)) {
+                    // private chat screen announces typing itself when shown
+                    if (ttsWrapper != null && prefs.get("typing_checkbox", false) &&
+                        TextMessageActivity.getVisibleChatUserId() != textmessage.nFromUserID) {
                         sender = Utils.getUserForDisplay(getService().getUsers(), textmessage.nFromUserID);
                         name = Utils.getDisplayName(getBaseContext(), sender);
                         ttsWrapper.speak(getString(R.string.text_tts_user_typing, name));

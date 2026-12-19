@@ -38,6 +38,7 @@ import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ListView;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.appcompat.app.AppCompatActivity;
@@ -50,8 +51,10 @@ import dk.bearware.backend.TeamTalkConnection;
 import dk.bearware.backend.TeamTalkConnectionListener;
 import dk.bearware.backend.TeamTalkService;
 import dk.bearware.data.MyTextMessage;
+import dk.bearware.data.Preferences;
 import dk.bearware.data.TextMessageAdapter;
 import dk.bearware.events.ClientEventListener;
+import dk.bearware.utils.PrefsHelper;
 
 public class TextMessageActivity
 extends AppCompatActivity implements TeamTalkConnectionListener, ClientEventListener.OnCmdUserTextMessageListener {
@@ -59,14 +62,46 @@ extends AppCompatActivity implements TeamTalkConnectionListener, ClientEventList
     public static final String TAG = "bearware";
     
     public static final String EXTRA_USERID = "userid";
-    
+
+    // Same wire protocol and timing as Qt client (textmessagedlg.cpp)
+    static final String TYPING_CMD = "typing";
+    static final int LOCAL_TYPING_DELAY = 5000;
+    static final int REMOTE_TYPING_DELAY = 10000;
+
+    // user ID of private chat currently shown on screen (0 = none)
+    private static int visibleChatUserId = 0;
+
     TeamTalkConnection mConnection;
     TextMessageAdapter adapter;
     AccessibilityAssistant accessibilityAssistant;
-    private long lastTypingTime = 0;
-    private Handler typingHandler = new Handler();
-    private Runnable stopTypingRunnable = () -> sendTypingStatus(false);
-    private Runnable remoteTypingTimeoutRunnable = () -> updateTitle(false);
+    private final Handler typingHandler = new Handler();
+    private boolean localTextChanged = false;
+    private boolean remoteTyping = false;
+    private final Runnable localTypingRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (localTextChanged) {
+                EditText send_msg = findViewById(R.id.user_im_edittext);
+                sendTypingStatus(send_msg.getText().length() > 0);
+                localTextChanged = false;
+            }
+            typingHandler.postDelayed(this, LOCAL_TYPING_DELAY);
+        }
+    };
+    private final Runnable remoteTypingTimeoutRunnable = () -> setRemoteTyping(false);
+
+    public static int getVisibleChatUserId() {
+        return visibleChatUserId;
+    }
+
+    int getUserId() {
+        return getIntent().getExtras().getInt(EXTRA_USERID);
+    }
+
+    boolean isTypingIndicatorEnabled() {
+        return new PrefsHelper(this).get(Preferences.PREF_GENERAL_TYPING_INDICATOR, true);
+    }
+
     TeamTalkService getService() {
         return mConnection.getService();
     }
@@ -123,8 +158,24 @@ extends AppCompatActivity implements TeamTalkConnectionListener, ClientEventList
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        visibleChatUserId = getUserId();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (visibleChatUserId == getUserId())
+            visibleChatUserId = 0;
+    }
+
+    @Override
     protected void onStop() {
         super.onStop();
+
+        typingHandler.removeCallbacks(localTypingRunnable);
+        setRemoteTyping(false);
 
         // Unbind from the service
         if(mConnection.isBound()) {
@@ -172,7 +223,7 @@ extends AppCompatActivity implements TeamTalkConnectionListener, ClientEventList
             if (sent) {
                 send_msg.setText("");
                 adapter.notifyDataSetChanged();
-                typingHandler.removeCallbacks(stopTypingRunnable);
+                localTextChanged = false;
                 sendTypingStatus(false);
             }
             else {
@@ -187,15 +238,13 @@ extends AppCompatActivity implements TeamTalkConnectionListener, ClientEventList
         send_msg.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
-                if (System.currentTimeMillis() - lastTypingTime > 2000) {
-                    sendTypingStatus(true);
-                    lastTypingTime = System.currentTimeMillis();
-                }
-                typingHandler.removeCallbacks(stopTypingRunnable);
-                typingHandler.postDelayed(stopTypingRunnable, 7000);
+                localTextChanged = true;
             }
             @Override public void afterTextChanged(Editable s) {}
         });
+
+        typingHandler.removeCallbacks(localTypingRunnable);
+        typingHandler.postDelayed(localTypingRunnable, LOCAL_TYPING_DELAY);
 
         updateTitle();
     }
@@ -206,40 +255,50 @@ extends AppCompatActivity implements TeamTalkConnectionListener, ClientEventList
     }
 
     void updateTitle() {
-        updateTitle(false);
-    }
-
-    void updateTitle(boolean isTyping) {
         String title = getResources().getString(R.string.title_activity_text_message);
-        int userid = this.getIntent().getExtras().getInt(EXTRA_USERID);
-        typingHandler.removeCallbacks(remoteTypingTimeoutRunnable);
-        if (isTyping) {
-            typingHandler.postDelayed(remoteTypingTimeoutRunnable, 9000);
-        }
-        User user = getService().getUsers().get(userid);
+        User user = getService().getUsers().get(getUserId());
         if(user != null) {
             String name = Utils.getDisplayName(getBaseContext(), user);
-            if (isTyping) {
-                setTitle(getString(R.string.text_user_typing_title, name));
-            } else {
-                setTitle(title + " - " + name);
+            setTitle(title + " - " + name);
+        }
+    }
+
+    void setRemoteTyping(boolean isTyping) {
+        typingHandler.removeCallbacks(remoteTypingTimeoutRunnable);
+        TextView typing_view = findViewById(R.id.user_im_typing);
+        if (isTyping && mConnection.isBound()) {
+            typingHandler.postDelayed(remoteTypingTimeoutRunnable, REMOTE_TYPING_DELAY);
+            if (!remoteTyping) {
+                User user = Utils.getUserForDisplay(getService().getUsers(), getUserId());
+                String text = getString(R.string.text_user_typing_title,
+                                        Utils.getDisplayName(getBaseContext(), user));
+                typing_view.setText(text);
+                typing_view.setVisibility(View.VISIBLE);
+                // announce once when remote user starts typing
+                typing_view.announceForAccessibility(text);
             }
+            remoteTyping = true;
+        }
+        else {
+            typing_view.setVisibility(View.GONE);
+            remoteTyping = false;
         }
     }
 
     @Override
     public void onCmdUserTextMessage(TextMessage textmessage) {
-        int userid = TextMessageActivity.this.getIntent().getExtras().getInt(EXTRA_USERID);
+        int userid = getUserId();
         
         if (textmessage.nFromUserID == userid && textmessage.nMsgType == TextMsgType.MSGTYPE_CUSTOM) {
-            if (textmessage.szMessage.startsWith("typing\r\n")) {
-                updateTitle(textmessage.szMessage.endsWith("1"));
+            String[] cmd = textmessage.szMessage.split("\r\n");
+            if (cmd.length >= 2 && cmd[0].equals(TYPING_CMD)) {
+                setRemoteTyping(cmd[1].equals("1") && isTypingIndicatorEnabled());
             }
             return;
         }
 
         if(adapter != null && textmessage.nFromUserID == userid && textmessage.nMsgType == TextMsgType.MSGTYPE_USER) {
-            updateTitle(false);
+            setRemoteTyping(false);
             accessibilityAssistant.lockEvents();
             adapter.notifyDataSetChanged();
             accessibilityAssistant.unlockEvents();
@@ -247,12 +306,14 @@ extends AppCompatActivity implements TeamTalkConnectionListener, ClientEventList
     }
 
     private void sendTypingStatus(boolean typing) {
+        if (!mConnection.isBound() || !isTypingIndicatorEnabled())
+            return;
         TextMessage msg = new TextMessage();
         msg.nMsgType = TextMsgType.MSGTYPE_CUSTOM;
         msg.nToUserID = getIntent().getExtras().getInt(EXTRA_USERID);
         msg.nChannelID = 0;
         msg.nFromUserID = getService().getTTInstance().getMyUserID();
-        msg.szMessage = "typing\r\n" + (typing ? "1" : "0");
+        msg.szMessage = TYPING_CMD + "\r\n" + (typing ? "1" : "0");
         getService().getTTInstance().doTextMessage(msg);
     }
 }
