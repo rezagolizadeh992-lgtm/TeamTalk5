@@ -40,6 +40,12 @@
 		android:summary="@string/pref_summary_show_usernames" />
 
     <CheckBoxPreference
+		android:key="typing_indicator_checkbox"
+		android:defaultValue="true"
+		android:title="@string/pref_title_typing_indicator"
+		android:summary="@string/pref_summary_typing_indicator" />
+
+    <CheckBoxPreference
 		android:key="vibrate_checkbox"
 		android:defaultValue="true"
 		android:title="@string/pref_title_vibrate" />
